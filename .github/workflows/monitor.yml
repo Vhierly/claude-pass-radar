@@ -2,7 +2,8 @@ name: Claude Pass Radar
 
 on:
   schedule:
-    # GitHub cron minimum is 5 minutes; runs may be delayed under load.
+    # GitHub cron minimum is 5 minutes; each scheduled run loops for ~56 minutes
+    # and scans every ~60 seconds inside the job (see LOOP_ITERATIONS below).
     - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
@@ -16,19 +17,26 @@ on:
         required: false
         default: ""
         type: string
+      loop_iterations:
+        description: "Manual test: number of 60s-spaced scans (max 60; scheduled runs use 56)"
+        required: false
+        default: "1"
+        type: string
 
 permissions:
   contents: read
   issues: write
 
 concurrency:
-  group: claude-pass-radar
+  # Scheduled runs share one group so only one long-running loop + one pending
+  # run exist. Manual runs get their own group so tests do not wait an hour.
+  group: claude-pass-radar-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'scheduled' }}
   cancel-in-progress: false
 
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
 
@@ -65,14 +73,42 @@ jobs:
           EXTRA_RSS_FEEDS: ${{ vars.EXTRA_RSS_FEEDS || '' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
           SOURCES: ${{ inputs.only || '' }}
+          LOOP_ITERATIONS: ${{ github.event_name == 'schedule' && '56' || inputs.loop_iterations || '1' }}
         run: |
           args=()
           if [ "${DRY_RUN}" = "1" ]; then args+=(--dry-run); fi
           if [ -n "${SOURCES}" ]; then args+=(--only "${SOURCES}"); fi
-          python radar.py scan "${args[@]}"
+
+          iterations="${LOOP_ITERATIONS:-1}"
+          case "${iterations}" in
+            ''|*[!0-9]*) iterations=1 ;;
+          esac
+          if [ "${iterations}" -lt 1 ]; then iterations=1; fi
+          if [ "${iterations}" -gt 60 ]; then iterations=60; fi
+
+          echo "[radar] starting ${iterations} scan(s), 60s cadence"
+          last_rc=0
+          i=0
+          while [ "${i}" -lt "${iterations}" ]; do
+            i=$((i + 1))
+            start=$(date +%s)
+            if python radar.py scan "${args[@]}"; then
+              last_rc=0
+            else
+              last_rc=$?
+            fi
+            if [ "${i}" -lt "${iterations}" ]; then
+              elapsed=$(( $(date +%s) - start ))
+              remaining=$(( 60 - elapsed ))
+              if [ "${remaining}" -gt 0 ]; then
+                sleep "${remaining}"
+              fi
+            fi
+          done
+          exit "${last_rc}"
 
       - name: Save radar state
-        if: always() && hashFiles('state/seen.json') != ''
+        if: always() && !inputs.dry_run && hashFiles('state/seen.json') != ''
         uses: actions/cache/save@v4
         with:
           path: state
