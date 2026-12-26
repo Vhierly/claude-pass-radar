@@ -486,9 +486,6 @@ def run_scan(args: argparse.Namespace) -> int:
     if delivered:
         seen_map = state.setdefault("seen", {})
         for c in fresh:
-            # Unverified candidates are retried on the next scan while still fresh.
-            if c.get("status") == "unverified":
-                continue
             seen_map[c["code"]] = {
                 "first_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(c["ts"])),
                 "first_seen_ts": c["ts"],
