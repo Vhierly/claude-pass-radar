@@ -22,15 +22,22 @@ on:
         required: false
         default: "1"
         type: string
+      chain:
+        description: "Internal: dispatch the next 56-scan run after this one finishes"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
   issues: write
+  actions: write
 
 concurrency:
-  # Scheduled runs share one group so only one long-running loop + one pending
-  # run exist. Manual runs get their own group so tests do not wait an hour.
-  group: claude-pass-radar-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'scheduled' }}
+  # Scheduled and chained runs share one group so only one long-running loop
+  # + one pending run exist. Plain manual runs get their own group so tests do
+  # not wait an hour.
+  group: claude-pass-radar-${{ (github.event_name == 'workflow_dispatch' && inputs.chain != true && inputs.chain != 'true') && github.run_id || 'main' }}
   cancel-in-progress: false
 
 jobs:
@@ -122,3 +129,22 @@ jobs:
           path: out/findings.json
           if-no-files-found: ignore
           retention-days: 3
+
+      - name: Chain next loop
+        if: success() && (github.event_name == 'schedule' || inputs.chain == true || inputs.chain == 'true')
+        env:
+          DISPATCH_TOKEN: ${{ secrets.RADAR_DISPATCH_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          http_code=$(curl -sS -o /tmp/dispatch.out -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/monitor.yml/dispatches" \
+            -d '{"ref":"main","inputs":{"loop_iterations":"56","chain":"true"}}')
+          echo "dispatch HTTP ${http_code}"
+          cat /tmp/dispatch.out || true
+          if [ "${http_code}" != "204" ]; then
+            echo "::error::Failed to chain next loop (HTTP ${http_code})"
+            exit 1
+          fi
