@@ -75,6 +75,7 @@ jobs:
           BLUESKY_APP_PASSWORD: ${{ secrets.BLUESKY_APP_PASSWORD }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MAX_AGE_MINUTES: ${{ vars.MAX_AGE_MINUTES || '30' }}
+          RADAR_TZ: ${{ vars.RADAR_TZ || 'Asia/Tokyo' }}
           DIRECTORY_MAX_AGE_MINUTES: ${{ vars.DIRECTORY_MAX_AGE_MINUTES || '1440' }}
           TELEGRAM_CHANNELS: ${{ vars.TELEGRAM_CHANNELS || 'claudereferrallinks,aiatmax' }}
           EXTRA_RSS_FEEDS: ${{ vars.EXTRA_RSS_FEEDS || '' }}

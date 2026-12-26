@@ -11,6 +11,7 @@ import sys
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
 import sources
@@ -20,6 +21,28 @@ DEFAULT_MAX_AGE_MINUTES = 30.0
 DEFAULT_OVERRIDES = {"directory": 24 * 60.0, "rss": 90.0, "news_rss": 180.0}
 STATE_PATH = os.environ.get("STATE_PATH", "state/seen.json")
 OUT_PATH = os.environ.get("OUT_PATH", "out/findings.json")
+
+
+def local_tz() -> Any:
+    """Timezone for user-facing times: RADAR_TZ (IANA name or UTC+9) or system local."""
+    name = os.environ.get("RADAR_TZ", "").strip()
+    if name:
+        match = re.fullmatch(r"(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?", name, re.IGNORECASE)
+        if match:
+            sign = 1 if match.group(1) == "+" else -1
+            minutes = int(match.group(2)) * 60 + int(match.group(3) or 0)
+            return timezone(sign * timedelta(minutes=minutes), name)
+        try:
+            from zoneinfo import ZoneInfo
+
+            return ZoneInfo(name)
+        except Exception:  # noqa: BLE001 - missing tzdata / unknown zone => fallback
+            pass
+    return datetime.now().astimezone().tzinfo
+
+
+def local_time_str(ts: float, fmt: str = "%Y-%m-%d %H:%M %Z") -> str:
+    return datetime.fromtimestamp(ts, local_tz()).strftime(fmt).strip()
 
 
 # --------------------------------------------------------------------------- #
@@ -191,7 +214,7 @@ def _findings_markdown(findings: list[dict[str, Any]], now: float) -> str:
         lines.append(
             f"- [{f['code']}](https://claude.ai/referral/{f['code']}) — "
             f"{_status_label(f.get('status', 'unverified'))} — "
-            f"source: {', '.join(f['sources'])} — {age_min}m ago"
+            f"source: {', '.join(f['sources'])} — {age_min}m ago ({local_time_str(f['ts'])})"
         )
     return "\n".join(lines)
 
@@ -208,7 +231,7 @@ def _telegram_message(batch: list[dict[str, Any]], now: float) -> str:
             f'<a href="{html.escape(link, quote=True)}">{html.escape(link)}</a>',
             f"Status: {html.escape(_status_label(f.get('status', 'unverified')))}",
             f"Source: {html.escape(src)}",
-            f"First seen: {age_min}m ago",
+            f"First seen: {html.escape(local_time_str(f['ts']))} ({age_min}m ago)",
         ]
         if snippet:
             lines.append(f"<i>{html.escape(snippet)}</i>")
@@ -252,10 +275,11 @@ def _discord_embeds(batch: list[dict[str, Any]], now: float) -> list[dict[str, A
                 "url": link,
                 "description": snippet or link,
                 "color": color,
+                "timestamp": datetime.fromtimestamp(f["ts"], timezone.utc).isoformat(),
                 "fields": [
                     {"name": "Link", "value": f"[{f['code']}]({link})", "inline": False},
                     {"name": "Source", "value": ", ".join(f["sources"][:4]) or "unknown", "inline": True},
-                    {"name": "First seen", "value": f"{age_min}m ago", "inline": True},
+                    {"name": "First seen", "value": f"{local_time_str(f['ts'])} ({age_min}m ago)", "inline": True},
                 ],
             }
         )
@@ -430,6 +454,7 @@ def run_scan(args: argparse.Namespace) -> int:
     summary_lines = [
         "## Claude Pass Radar",
         "",
+        f"- Scanned at: {local_time_str(now)}",
         f"- Sources succeeded: {len(succeeded)}; failed: {len(failed)}",
         f"- Fresh candidates: {len(fresh)} (valid: {len(notify_candidates)}, invalid: {invalid_count}, unverified: {unverified_count})",
     ]
