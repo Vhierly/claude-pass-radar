@@ -6,6 +6,7 @@ import argparse
 import html
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -115,28 +116,54 @@ def aggregate_items(
 # Optional link verification
 # --------------------------------------------------------------------------- #
 
-def verify_code(code: str, timeout: float = 8.0) -> str:
-    """Best-effort check via Anthropic's public referral status endpoint."""
-    url = f"https://claude.ai/api/referral/code/{urllib.parse.quote(code)}"
-    try:
-        body = sources.http_get(
-            url,
-            timeout=timeout,
-            headers={
-                "Accept": "application/json",
-                "Referer": "https://claude.ai/",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            },
-        )
-        data = json.loads(body.decode("utf-8", "replace"))
+def _parse_referral_status(body: bytes) -> str | None:
+    text = body.decode("utf-8", "replace")
+    chunks = [text.strip()]
+    chunks.extend(re.findall(r"\{[^{}]*\}", text))
+    for chunk in chunks:
+        try:
+            data = json.loads(chunk)
+        except Exception:  # noqa: BLE001
+            continue
         if isinstance(data, dict):
             valid = data.get("is_valid")
             if valid is True:
                 return "valid"
             if valid is False:
                 return "invalid"
-    except Exception:  # noqa: BLE001 - Cloudflare/404/etc. => unverified
-        return "unverified"
+    return None
+
+
+def verify_code(code: str, timeout: float = 8.0) -> str:
+    """Best-effort check via Anthropic's public referral status endpoint.
+
+    GitHub Actions runner IPs are often challenged by Cloudflare, so fall back
+    to r.jina.ai (plain text fetch) when the direct API call is blocked.
+    """
+    api_url = f"https://claude.ai/api/referral/code/{urllib.parse.quote(code)}"
+    headers = {
+        "Accept": "application/json",
+        "Referer": "https://claude.ai/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
+    try:
+        status = _parse_referral_status(sources.http_get(api_url, timeout=timeout, headers=headers))
+        if status:
+            return status
+    except Exception:  # noqa: BLE001 - Cloudflare/404/etc.; try fallback
+        pass
+    try:
+        status = _parse_referral_status(
+            sources.http_get(
+                f"https://r.jina.ai/{api_url}",
+                timeout=max(timeout, 15.0),
+                headers={"Accept": "text/plain", "User-Agent": headers["User-Agent"]},
+            )
+        )
+        if status:
+            return status
+    except Exception:  # noqa: BLE001 - proxy down/rate limited
+        pass
     return "unverified"
 
 
@@ -374,6 +401,11 @@ def run_scan(args: argparse.Namespace) -> int:
     # Valid links first, then newest first.
     fresh.sort(key=lambda c: (0 if c.get("status") == "valid" else 1, -c["ts"]))
 
+    notify_candidates = [c for c in fresh if c.get("status") == "valid"]
+    skipped_candidates = [c for c in fresh if c.get("status") != "valid"]
+    invalid_count = sum(1 for c in skipped_candidates if c.get("status") == "invalid")
+    unverified_count = sum(1 for c in skipped_candidates if c.get("status") != "invalid")
+
     payload_findings = [
         {
             "code": c["code"],
@@ -391,17 +423,20 @@ def run_scan(args: argparse.Namespace) -> int:
     print(f"[radar] items={len(all_items)} candidates={len(candidates)} fresh={len(fresh)}")
     for f in payload_findings:
         print(f"  {f['url']} [{f['status']}] {', '.join(f['sources'])}")
+    if skipped_candidates:
+        summary_skip = ", ".join(f"{c['code']}={c.get('status', 'unverified')}" for c in skipped_candidates)
+        print(f"[radar] not notifying {len(skipped_candidates)} non-valid candidate(s): {summary_skip}")
 
     summary_lines = [
         "## Claude Pass Radar",
         "",
         f"- Sources succeeded: {len(succeeded)}; failed: {len(failed)}",
-        f"- Fresh candidates: {len(fresh)}",
+        f"- Fresh candidates: {len(fresh)} (valid: {len(notify_candidates)}, invalid: {invalid_count}, unverified: {unverified_count})",
     ]
     if failed:
         summary_lines.append(f"- Failed sources: {', '.join(failed)}")
-    if payload_findings:
-        summary_lines += ["", "### New findings", _findings_markdown(fresh, now)]
+    if notify_candidates:
+        summary_lines += ["", "### New findings", _findings_markdown(notify_candidates, now)]
     summary = "\n".join(summary_lines)
     write_step_summary(summary)
 
@@ -417,7 +452,7 @@ def run_scan(args: argparse.Namespace) -> int:
         return 0
 
     delivered = True
-    if payload_findings:
+    if notify_candidates:
         token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
         chats = _telegram_chats(env)
         discord_url = env.get("DISCORD_WEBHOOK_URL", "").strip()
@@ -426,21 +461,21 @@ def run_scan(args: argparse.Namespace) -> int:
         notified = False
         try:
             if token and chats:
-                for offset in range(0, len(fresh), 5):
-                    batch = fresh[offset : offset + 5]
+                for offset in range(0, len(notify_candidates), 5):
+                    batch = notify_candidates[offset : offset + 5]
                     text = _telegram_message(batch, now)
                     for chat in chats:
                         send_telegram(token, chat, text)
-                print(f"[radar] sent {len(fresh)} findings to {len(chats)} Telegram chat(s)")
+                print(f"[radar] sent {len(notify_candidates)} findings to {len(chats)} Telegram chat(s)")
                 notified = True
             if discord_url:
-                for offset in range(0, len(fresh), 10):
-                    send_discord(discord_url, fresh[offset : offset + 10], now)
-                print(f"[radar] sent {len(fresh)} findings to Discord webhook")
+                for offset in range(0, len(notify_candidates), 10):
+                    send_discord(discord_url, notify_candidates[offset : offset + 10], now)
+                print(f"[radar] sent {len(notify_candidates)} findings to Discord webhook")
                 notified = True
             if not notified:
                 if gh_token and repo and env.get("ISSUE_FALLBACK", "1") != "0":
-                    issue_url = create_github_issue(repo, gh_token, fresh, now)
+                    issue_url = create_github_issue(repo, gh_token, notify_candidates, now)
                     print(f"[radar] created GitHub issue: {issue_url}")
                 else:
                     print("[radar] no notifier configured; findings printed to stdout/summary only")
@@ -451,6 +486,9 @@ def run_scan(args: argparse.Namespace) -> int:
     if delivered:
         seen_map = state.setdefault("seen", {})
         for c in fresh:
+            # Unverified candidates are retried on the next scan while still fresh.
+            if c.get("status") == "unverified":
+                continue
             seen_map[c["code"]] = {
                 "first_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(c["ts"])),
                 "first_seen_ts": c["ts"],
