@@ -1,0 +1,20 @@
+name: Debug Verify
+
+on: workflow_dispatch
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Curl referral API
+        run: |
+          for code in 2BRF2YbmdQ tvjlClHtvw eco3PFJVag; do
+            echo "== $code =="
+            curl -sS -m 15 -w "\nHTTP %{http_code}\n" \
+              -H "Accept: application/json" \
+              -H "Referer: https://claude.ai/" \
+              -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" \
+              "https://claude.ai/api/referral/code/$code" | head -c 600
+            echo
+          done
